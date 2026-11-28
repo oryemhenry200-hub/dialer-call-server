@@ -65,7 +65,7 @@ app.post('/call', async (req, res) => {
     try {
       await getMessaging().send({
         token: fcmToken,
-        data: { type: 'incoming_call', from, room, url: LIVEKIT_URL, token: calleeToken },
+        data: { type: 'incoming_call', caller: from, room, url: LIVEKIT_URL, token: calleeToken },
         android: { priority: 'high', ttl: 45000 },
       });
     } catch (e) {
