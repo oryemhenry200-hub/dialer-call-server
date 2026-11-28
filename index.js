@@ -2,8 +2,10 @@
 // Secrets come from environment variables set on Render, never written in this file:
 //   LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, FIREBASE_SERVICE_ACCOUNT
 import express from 'express';
-import { initializeApp, cert } from "firebase-admin/app";
-import { getMessaging } from "firebase-admin/messaging";
+import { initializeApp, cert } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import { getFirestore } from 'firebase-admin/firestore';
+import { getMessaging } from 'firebase-admin/messaging';
 import { AccessToken } from 'livekit-server-sdk';
 import crypto from 'crypto';
 
@@ -14,7 +16,7 @@ for (const [k, v] of Object.entries({ LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_
 
 initializeApp({ credential: cert(JSON.parse(FIREBASE_SERVICE_ACCOUNT)) });
 
-const db = admin.firestore();
+const db = getFirestore();
 
 async function makeToken(identity, room) {
   const at = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, { identity, ttl: '15m' });
@@ -33,7 +35,7 @@ app.post('/call', async (req, res) => {
   let from;
   try {
     const idToken = (req.headers.authorization || '').replace(/^Bearer /, '');
-    const decoded = await admin.auth().verifyIdToken(idToken);
+    const decoded = await getAuth().verifyIdToken(idToken);
     from = decoded.phone_number;
     if (!from) return res.status(401).json({ error: 'no_phone_number' });
   } catch (e) {
@@ -61,7 +63,7 @@ app.post('/call', async (req, res) => {
 
     // 4. Ring the other phone
     try {
-      await admin.messaging().send({
+      await getMessaging().send({
         token: fcmToken,
         data: { type: 'incoming_call', from, room, url: LIVEKIT_URL, token: calleeToken },
         android: { priority: 'high', ttl: 45000 },
