@@ -2,7 +2,8 @@
 // Secrets come from environment variables set on Render, never written in this file:
 //   LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, FIREBASE_SERVICE_ACCOUNT
 import express from 'express';
-import admin from 'firebase-admin';
+import { initializeApp, cert } from "firebase-admin/app";
+import { getMessaging } from "firebase-admin/messaging";
 import { AccessToken } from 'livekit-server-sdk';
 import crypto from 'crypto';
 
@@ -11,7 +12,8 @@ for (const [k, v] of Object.entries({ LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_
   if (!v) { console.error(`Missing environment variable: ${k}`); process.exit(1); }
 }
 
-admin.initializeApp({ credential: admin.credential.cert(JSON.parse(FIREBASE_SERVICE_ACCOUNT)) });
+initializeApp({ credential: cert(JSON.parse(FIREBASE_SERVICE_ACCOUNT)) });
+
 const db = admin.firestore();
 
 async function makeToken(identity, room) {
