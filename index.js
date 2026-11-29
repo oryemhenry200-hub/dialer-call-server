@@ -9,6 +9,7 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { getMessaging } from 'firebase-admin/messaging';
 import { AccessToken } from 'livekit-server-sdk';
 import crypto from 'crypto';
+import { hit } from './limiter.js';
 
 const { LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, FIREBASE_SERVICE_ACCOUNT } = process.env;
 for (const [k, v] of Object.entries({ LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, FIREBASE_SERVICE_ACCOUNT })) {
@@ -19,10 +20,18 @@ initializeApp({ credential: cert(JSON.parse(FIREBASE_SERVICE_ACCOUNT)) });
 const db = getFirestore();
 
 const PHONE_RE = /^\+\d{8,15}$/;
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
 
 async function makeToken(identity, room) {
   const at = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, { identity, ttl: '15m' });
-  at.addGrant({ roomJoin: true, room, canPublish: true, canSubscribe: true });
+  at.addGrant({
+    roomJoin: true,
+    room,
+    canPublish: true,
+    canSubscribe: true,
+    canPublishData: false, // calls only need audio
+  });
   return at.toJwt();
 }
 
@@ -38,10 +47,19 @@ async function authenticate(req) {
 }
 
 const app = express();
+app.set('trust proxy', 1); // Render sits in front of the server, so use the real client address
 app.use(express.json({ limit: '100kb' }));
 
 // Used to check the server is awake
 app.get('/', (_req, res) => res.send('ok'));
+
+// Stops any single address from hammering the server
+app.use((req, res, next) => {
+  if (!hit(`ip:${req.ip}`, 60, MINUTE)) {
+    return res.status(429).json({ error: 'too_many_requests' });
+  }
+  next();
+});
 
 app.post('/call', async (req, res) => {
   // 1. Who is calling? Only signed-in app users are allowed.
@@ -55,19 +73,29 @@ app.post('/call', async (req, res) => {
   }
   if (to === from) return res.status(400).json({ error: 'cannot_call_yourself' });
 
+  // 3. Limits: a person can't start calls in a loop or keep ringing the same phone
+  if (
+    !hit(`call:${from}:min`, 6, MINUTE) ||
+    !hit(`call:${from}:hour`, 60, HOUR) ||
+    !hit(`pair:${from}>${to}`, 3, MINUTE) ||
+    !hit(`ringing:${to}`, 10, MINUTE)
+  ) {
+    return res.status(429).json({ error: 'too_many_requests' });
+  }
+
   try {
-    const snap = await db.collection('users').doc(to).get();
+    const snap = await db.collection('tokens').doc(to).get();
     const fcmToken = snap.exists ? snap.data().fcmToken : null;
     if (!fcmToken) return res.status(404).json({ error: 'not_available' });
 
-    // 3. Make a private room and one pass for each person
+    // 4. Make a private room and one pass for each person
     const room = 'call_' + crypto.randomUUID();
     const [callerToken, calleeToken] = await Promise.all([
       makeToken(from, room),
       makeToken(to, room),
     ]);
 
-    // 4. Ring the other phone
+    // 5. Ring the other phone
     try {
       await getMessaging().send({
         token: fcmToken,
@@ -76,6 +104,8 @@ app.post('/call', async (req, res) => {
       });
     } catch (e) {
       if (e.code === 'messaging/registration-token-not-registered') {
+        // That phone no longer exists: forget its address
+        await db.collection('tokens').doc(to).delete().catch(() => {});
         return res.status(404).json({ error: 'not_available' });
       }
       throw e;
@@ -92,6 +122,9 @@ app.post('/call', async (req, res) => {
 app.post('/match', async (req, res) => {
   const me = await authenticate(req);
   if (!me) return res.status(401).json({ error: 'not_signed_in' });
+  if (!hit(`match:${me}`, 20, HOUR)) {
+    return res.status(429).json({ error: 'too_many_requests' });
+  }
 
   const input = req.body && Array.isArray(req.body.numbers) ? req.body.numbers : [];
   const numbers = [...new Set(input.filter((n) => typeof n === 'string' && PHONE_RE.test(n)))].slice(0, 500);
