@@ -3,10 +3,7 @@
 // Secrets come from environment variables set on Render, never written in this file:
 //   LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, FIREBASE_SERVICE_ACCOUNT
 import express from 'express';
-import { initializeApp, cert } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
-import { getFirestore } from 'firebase-admin/firestore';
-import { getMessaging } from 'firebase-admin/messaging';
+import admin from 'firebase-admin';
 import { AccessToken } from 'livekit-server-sdk';
 import crypto from 'crypto';
 import { hit } from './limiter.js';
@@ -16,8 +13,8 @@ for (const [k, v] of Object.entries({ LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_
   if (!v) { console.error(`Missing environment variable: ${k}`); process.exit(1); }
 }
 
-initializeApp({ credential: cert(JSON.parse(FIREBASE_SERVICE_ACCOUNT)) });
-const db = getFirestore();
+admin.initializeApp({ credential: admin.credential.cert(JSON.parse(FIREBASE_SERVICE_ACCOUNT)) });
+const db = admin.firestore();
 
 const PHONE_RE = /^\+\d{8,15}$/;
 const MINUTE = 60 * 1000;
@@ -35,15 +32,20 @@ async function makeToken(identity, room) {
   return at.toJwt();
 }
 
-/** Returns the caller's verified phone number, or null if they are not signed in. */
-async function authenticate(req) {
+/** Returns the verified sign-in details of the caller, or null if they are not signed in. */
+async function verify(req) {
   try {
     const idToken = (req.headers.authorization || '').replace(/^Bearer /, '');
-    const decoded = await getAuth().verifyIdToken(idToken);
-    return decoded.phone_number || null;
+    return await admin.auth().verifyIdToken(idToken);
   } catch (e) {
     return null;
   }
+}
+
+/** Returns the caller's verified phone number, or null if they are not signed in. */
+async function authenticate(req) {
+  const decoded = await verify(req);
+  return (decoded && decoded.phone_number) || null;
 }
 
 const app = express();
@@ -97,9 +99,9 @@ app.post('/call', async (req, res) => {
 
     // 5. Ring the other phone
     try {
-      await getMessaging().send({
+      await admin.messaging().send({
         token: fcmToken,
-        data: { type: 'incoming_call', caller: from, room, url: LIVEKIT_URL, token: calleeToken },
+        data: { type: 'incoming_call', from, room, url: LIVEKIT_URL, token: calleeToken },
         android: { priority: 'high', ttl: 45000 },
       });
     } catch (e) {
@@ -134,6 +136,32 @@ app.post('/match', async (req, res) => {
     const refs = numbers.map((n) => db.collection('users').doc(n));
     const snaps = await db.getAll(...refs);
     res.json({ registered: snaps.filter((s) => s.exists).map((s) => s.id) });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'server_error' });
+  }
+});
+
+// Delete the signed-in person's account and everything we store about them
+app.post('/delete-account', async (req, res) => {
+  const decoded = await verify(req);
+  if (!decoded || !decoded.phone_number) return res.status(401).json({ error: 'not_signed_in' });
+  const phone = decoded.phone_number;
+  if (!hit(`delete:${phone}`, 3, HOUR)) {
+    return res.status(429).json({ error: 'too_many_requests' });
+  }
+
+  try {
+    await Promise.all([
+      db.collection('users').doc(phone).delete(),
+      db.collection('tokens').doc(phone).delete(),
+    ]);
+    try {
+      await admin.auth().deleteUser(decoded.uid);
+    } catch (e) {
+      if (e.code !== 'auth/user-not-found') throw e; // already gone is fine
+    }
+    res.json({ ok: true });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: 'server_error' });
